@@ -117,3 +117,8 @@ class StatsOut(BaseModel):
     max_chains: int
     bucket_width_ms: float
     version: int
+    # Bounded hot first-report index and how many records currently live in
+    # memory vs. only in the temporary SQLite cold tier.
+    max_first_reports: int = 1000
+    first_reports_in_memory: int = 0
+    first_reports_cold: int = 0

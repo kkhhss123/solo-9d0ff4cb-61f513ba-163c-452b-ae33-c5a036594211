@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Query, Request
+from fastapi.responses import JSONResponse
 
+from .cold import ColdStoreError
 from .config import Settings
 from .models import (
     BucketOut,
@@ -31,16 +33,26 @@ histogram where each bucket carries the full chain of its latest
 chain-bearing request.
 
 * Reports are counted once per trace ID. Repeated reports are acknowledged but
-  not re-counted.
+  not re-counted; a re-report of a trace whose first report left the hot index
+  still returns the original bucket and the bucket's current count.
+* The first-report index keeps at most ``HISTOGRAM_MAX_FIRST_REPORTS`` most
+  recent records in memory; older records stay queryable in a fresh temporary
+  SQLite cold tier. Every process starts empty.
+* A chain arriving long after its first report is evicted still attaches to
+  the original bucket/duration/first-report order; the sample fields are
+  copied onto the retained chain and dropped with it.
 * Only the last ``HISTOGRAM_MAX_CHAINS`` chains received are retained;
   eviction never changes bucket counts.
 * A bucket's sample is the still-retained chain-bearing request with the
   *latest* first report; buckets with no surviving chain return null.
 * One query may span several routes and always reflects a single instant.
-* Reports and evictions keep working while a query is in flight.
+* If the cold SQLite tier fails, memory-hit duplicate reports and histogram
+  queries keep working; a report that needs a failing database returns 503
+  without changing state and can be resent after recovery.
 
-Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100) and
-``HISTOGRAM_MAX_CHAINS`` (default 100).
+Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100),
+``HISTOGRAM_MAX_CHAINS`` (default 100) and
+``HISTOGRAM_MAX_FIRST_REPORTS`` (default 1000).
 """
 
 
@@ -54,13 +66,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.store = store or HistogramStore(resolved)
+        # A store injected by tests is owned by the caller, but closing its
+        # cold tier on shutdown is harmless for fresh per-test temp DBs too.
+        active_store = store or HistogramStore(resolved)
+        app.state.store = active_store
         app.state.settings = resolved
-        yield
+        try:
+            yield
+        finally:
+            active_store.close()
 
     app = FastAPI(
         title=title,
-        version="1.0.0",
+        version="1.1.0",
         description=DESCRIPTION,
         lifespan=lifespan,
         openapi_tags=[
@@ -69,6 +87,22 @@ def create_app(
             {"name": "ops", "description": "Health and counters."},
         ],
     )
+
+    @app.exception_handler(ColdStoreError)
+    async def cold_store_error_handler(
+        request: Request, exc: ColdStoreError
+    ) -> JSONResponse:
+        # A database read/write failure on the report path must be visible as
+        # an error (not a silent 202); the store has already left all state
+        # untouched, so the upstream can resend after recovery.
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "1"},
+            content={
+                "error": "cold_store_unavailable",
+                "detail": str(exc),
+            },
+        )
 
     def get_store(request: Request) -> HistogramStore:
         return request.app.state.store
@@ -171,9 +205,13 @@ def create_app(
             "status": "ok",
             "bucket_width_ms": stats.bucket_width_ms,
             "max_chains": stats.max_chains,
+            "max_first_reports": stats.max_first_reports,
+            "first_reports_in_memory": stats.first_reports_in_memory,
+            "first_reports_cold": stats.first_reports_cold,
             "unique_reports": stats.unique_reports,
             "used_buckets": stats.used_buckets,
             "chains_retained": stats.chains_retained,
+            "cold_tier": "temporary-sqlite",
             "version": stats.version,
         }
 
@@ -187,6 +225,9 @@ def create_app(
             max_chains=current.max_chains,
             bucket_width_ms=current.bucket_width_ms,
             version=current.version,
+            max_first_reports=current.max_first_reports,
+            first_reports_in_memory=current.first_reports_in_memory,
+            first_reports_cold=current.first_reports_cold,
         )
 
     return app

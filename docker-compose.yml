@@ -7,4 +7,9 @@ services:
     environment:
       HISTOGRAM_BUCKET_WIDTH_MS: "${HISTOGRAM_BUCKET_WIDTH_MS:-100}"
       HISTOGRAM_MAX_CHAINS: "${HISTOGRAM_MAX_CHAINS:-100}"
+      # Hot first-report index cap; overflow records spill to a fresh
+      # temporary SQLite file inside the container (no volume, empty start).
+      HISTOGRAM_MAX_FIRST_REPORTS: "${HISTOGRAM_MAX_FIRST_REPORTS:-1000}"
+      # Leave empty (default) to use a per-process temp SQLite file.
+      HISTOGRAM_SQLITE_PATH: "${HISTOGRAM_SQLITE_PATH:-}"
     restart: unless-stopped

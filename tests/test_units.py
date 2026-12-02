@@ -10,24 +10,30 @@ from app.store import HistogramStore
 
 async def test_bucket_boundaries_are_decimal_exact():
     store = HistogramStore(Settings(bucket_width_ms=100, max_chains=10))
-    cases = {
-        0.0: 0,
-        0.1: 0,
-        99.999: 0,
-        100.0: 1,  # exact boundary belongs to the upper bucket
-        150.0: 1,
-        200.0: 2,
-    }
-    for duration, expected in cases.items():
-        assert store.bucket_index(duration) == expected
-    assert store.bucket_bounds(1) == (100.0, 200.0)
+    try:
+        cases = {
+            0.0: 0,
+            0.1: 0,
+            99.999: 0,
+            100.0: 1,  # exact boundary belongs to the upper bucket
+            150.0: 1,
+            200.0: 2,
+        }
+        for duration, expected in cases.items():
+            assert store.bucket_index(duration) == expected
+        assert store.bucket_bounds(1) == (100.0, 200.0)
 
-    # Sub-millisecond width exercises the Decimal path: binary floats would
-    # round 0.3 / 0.1 to 2.999... and put 0.3 in bucket 2.
-    narrow = HistogramStore(Settings(bucket_width_ms=0.1, max_chains=10))
-    assert narrow.bucket_index(0.1) == 1
-    assert narrow.bucket_index(0.3) == 3
-    assert narrow.bucket_bounds(3) == (0.3, 0.4)
+        # Sub-millisecond width exercises the Decimal path: binary floats would
+        # round 0.3 / 0.1 to 2.999... and put 0.3 in bucket 2.
+        narrow = HistogramStore(Settings(bucket_width_ms=0.1, max_chains=10))
+        try:
+            assert narrow.bucket_index(0.1) == 1
+            assert narrow.bucket_index(0.3) == 3
+            assert narrow.bucket_bounds(3) == (0.3, 0.4)
+        finally:
+            narrow.close()
+    finally:
+        store.close()
 
 
 async def test_settings_validate_environment(monkeypatch):
